@@ -1,0 +1,217 @@
+name: CI/CD Pipeline
+
+on:
+  push:
+    branches:
+      - master
+      - staging
+    tags:
+      - 'v*'
+  pull_request:
+
+env:
+  DOCKER_IMAGE: aviorma/hello-devops
+  AWS_REGION: us-east-1
+
+jobs:
+  # Detect what changed (for Terraform only)
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      infra: ${{ steps.filter.outputs.infra }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Check for changes
+        uses: dorny/paths-filter@v3
+        id: filter
+        with:
+          filters: |
+            infra:
+              - 'infra/**'
+
+  # Validation - runs on every commit
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.21'
+          cache: true
+
+      - name: Run tests
+        run: go test -v ./...
+
+      - name: Lint Helm chart
+        run: |
+          helm lint ./helm/hello-devops
+          echo "✅ Helm chart valid"
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.6.0
+
+      - name: Validate Terraform
+        run: |
+          cd infra
+          terraform fmt -check -recursive
+          terraform init -backend=false
+          terraform validate
+          echo "✅ Terraform valid"
+
+  # Terraform plan/apply - only when infra changes
+  terraform:
+    runs-on: ubuntu-latest
+    needs: [validate, changes]
+    if: needs.changes.outputs.infra == 'true' && github.event_name == 'push'
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.6.0
+
+      - name: Terraform Init
+        run: terraform init -backend=false
+        working-directory: ./infra
+
+      - name: Terraform Plan
+        run: |
+          echo "🔍 Running Terraform Plan..."
+          terraform plan -input=false
+        working-directory: ./infra
+
+      # Uncomment when AWS credentials are configured:
+      # - name: Configure AWS credentials
+      #   uses: aws-actions/configure-aws-credentials@v4
+      #   with:
+      #     aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+      #     aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+      #     aws-region: ${{ env.AWS_REGION }}
+      #
+      # - name: Terraform Apply
+      #   run: terraform apply -auto-approve -input=false
+      #   working-directory: ./infra
+
+      - name: Terraform Summary
+        run: |
+          echo "✅ Terraform plan completed"
+          echo "📁 Changed files in infra/ detected"
+          echo "⚠️  Uncomment apply step when AWS credentials are configured"
+
+  # Build and deploy to STAGING - staging branch
+  deploy-staging:
+    runs-on: ubuntu-latest
+    needs: validate
+    if: github.ref == 'refs/heads/staging' && github.event_name == 'push'
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build Docker image
+        run: docker build -t $DOCKER_IMAGE:${{ github.sha }} .
+
+      - name: Test Docker image
+        run: |
+          docker run -d --name test -p 8080:8080 $DOCKER_IMAGE:${{ github.sha }}
+          sleep 5
+          curl -f http://localhost:8080/health/liveness
+          curl -f http://localhost:8080/health/readiness
+          docker stop test
+          echo "✅ Health checks passed"
+
+      - name: Login to Docker Hub
+        run: echo "${{ secrets.DOCKERHUB_TOKEN }}" | docker login -u "${{ vars.DOCKERHUB_USER }}" --password-stdin
+
+      - name: Push Docker image
+        run: |
+          docker push $DOCKER_IMAGE:${{ github.sha }}
+          docker tag $DOCKER_IMAGE:${{ github.sha }} $DOCKER_IMAGE:staging
+          docker push $DOCKER_IMAGE:staging
+          echo "✅ Pushed $DOCKER_IMAGE:staging"
+
+      - name: Deploy to Staging
+        run: |
+          echo "🚀 Deploying to Staging..."
+          helm template hello-devops ./helm/hello-devops \
+            --namespace hello-devops-staging \
+            --values ./helm/values/values-staging.yaml \
+            --set image.repository=$DOCKER_IMAGE \
+            --set image.tag=${{ github.sha }} > /dev/null
+          echo "✅ Staging deployment validated"
+          echo ""
+          echo "To deploy manually:"
+          echo "helm upgrade --install hello-devops ./helm/hello-devops \\"
+          echo "  --namespace hello-devops-staging \\"
+          echo "  --values ./helm/values/values-staging.yaml \\"
+          echo "  --set image.tag=${{ github.sha }}"
+
+          # Uncomment when AWS/EKS credentials are configured:
+          # helm upgrade --install hello-devops ./helm/hello-devops \
+          #   --namespace hello-devops-staging \
+          #   --values ./helm/values/values-staging.yaml \
+          #   --set image.repository=$DOCKER_IMAGE \
+          #   --set image.tag=${{ github.sha }} \
+          #   --wait --timeout 5m
+
+  # Build and deploy to PRODUCTION - master branch
+  deploy-production:
+    runs-on: ubuntu-latest
+    needs: validate
+    if: github.ref == 'refs/heads/master' && github.event_name == 'push'
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build Docker image
+        run: docker build -t $DOCKER_IMAGE:${{ github.sha }} .
+
+      - name: Test Docker image
+        run: |
+          docker run -d --name test -p 8080:8080 $DOCKER_IMAGE:${{ github.sha }}
+          sleep 5
+          curl -f http://localhost:8080/health/liveness
+          curl -f http://localhost:8080/health/readiness
+          docker stop test
+          echo "✅ Health checks passed"
+
+      - name: Login to Docker Hub
+        run: echo "${{ secrets.DOCKERHUB_TOKEN }}" | docker login -u "${{ vars.DOCKERHUB_USER }}" --password-stdin
+
+      - name: Push Docker image
+        run: |
+          docker push $DOCKER_IMAGE:${{ github.sha }}
+          docker tag $DOCKER_IMAGE:${{ github.sha }} $DOCKER_IMAGE:master
+          docker push $DOCKER_IMAGE:master
+          echo "✅ Pushed $DOCKER_IMAGE:master"
+
+      - name: Deploy to Production
+        run: |
+          echo "🏭 Production Deployment"
+          echo "========================"
+          echo "Image: $DOCKER_IMAGE:${{ github.sha }}"
+          echo "Namespace: hello-devops-production"
+          echo ""
+          echo "To deploy manually:"
+          echo "helm upgrade --install hello-devops ./helm/hello-devops \\"
+          echo "  --namespace hello-devops-production \\"
+          echo "  --values ./helm/values/values-production.yaml \\"
+          echo "  --set image.tag=${{ github.sha }}"
+          echo ""
+          echo "⚠️  Production deployment is manual - uncomment when ready"
+
+          # Uncomment when ready for production deployment:
+          # helm upgrade --install hello-devops ./helm/hello-devops \
+          #   --namespace hello-devops-production \
+          #   --values ./helm/values/values-production.yaml \
+          #   --set image.repository=$DOCKER_IMAGE \
+          #   --set image.tag=${{ github.sha }} \
+          #   --wait --timeout 5m
